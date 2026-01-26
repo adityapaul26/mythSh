@@ -2,30 +2,31 @@
 *.o
 
 # Compiled binary
-/build
+mythsh
+mythSh
 
-# Backup files
-*~
-*.bak
+# Build directories
+build/
 
-# Temporary files
-*.tmp
+# History and runtime files
+.mythsh_history
+mythsh_history
 
-# Editor-specific files
+# Editor and Tooling
 .vscode/
 .idea/
+.cache/
+compile_commands.json
 *.swp
 *.swo
 
+# Backup and Temporary files
+*~
+*.bak
+*.tmp
 
-# Logs
+# Logs and Dumps
 *.log
-
-# Core dumps
 core
 
-# qodo
-.qodo
-
-mythSh
-./mythSh_history
+GEMINI.md

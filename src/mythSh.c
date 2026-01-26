@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include <ctype.h>
 
 #ifndef HOST_NAME_MAX
 #ifdef MAXHOSTNAMELEN
@@ -40,8 +41,7 @@ int history_count = 0;
 int history_index = 0;
 
 char current_prompt[MAX_PROMPT] = "mythsh> "; // default prompt
-char current_prompt_template[MAX_PROMPT] =
-    ""; // empty means no dynamic template
+char current_prompt_template[MAX_PROMPT] = ""; // empty means no dynamic template
 bool has_prompt_template = false;
 
 /* Simple tokenization on whitespace. Note: this does NOT support quoted args.
@@ -111,6 +111,44 @@ static bool is_utf8_locale(void) {
     }
   }
   return false;
+}
+
+/* Replace literal backslash-n sequences ("\\n") with actual newline characters.
+   Works in-place; 'str' buffer must be at most size bytes long. */
+void replace_escaped_newlines(char *str, size_t size) {
+  char buffer[MAX_PROMPT];
+  size_t i = 0, j = 0;
+  (void)size; // size not used now; we limit by MAX_PROMPT
+  while (str[i] != '\0' && j < MAX_PROMPT - 1) {
+    if (str[i] == '\\' && str[i + 1] == 'n') {
+      buffer[j++] = '\n';
+      i += 2;
+    } else {
+      buffer[j++] = str[i++];
+    }
+  }
+  buffer[j] = '\0';
+  /* Copy back safely */
+  strncpy(str, buffer, MAX_PROMPT - 1);
+  str[MAX_PROMPT - 1] = '\0';
+}
+
+void set_prompt_by_preset(const char *preset) {
+  if (strcmp(preset, "modern") == 0) {
+    strncpy(current_prompt_template, "╭─%u%h%d%g\\n╰─>", MAX_PROMPT - 1);
+  } else if (strcmp(preset, "clean") == 0) {
+    strncpy(current_prompt_template, "%u@%h %d %g > ", MAX_PROMPT - 1);
+  } else if (strcmp(preset, "minimal") == 0) {
+    strncpy(current_prompt_template, "%d %g > ", MAX_PROMPT - 1);
+  } else if (strcmp(preset, "retro") == 0) {
+    strncpy(current_prompt_template, "[%u@%h %d]$ ", MAX_PROMPT - 1);
+  } else {
+    // default fallback
+    strncpy(current_prompt_template, "%u%h%d%g> ", MAX_PROMPT - 1);
+  }
+  current_prompt_template[MAX_PROMPT - 1] = '\0';
+  replace_escaped_newlines(current_prompt_template, MAX_PROMPT);
+  has_prompt_template = true;
 }
 
 /* Build prompt from a template with %u (user), %h (hostname), %d (cwd). */
@@ -317,26 +355,6 @@ void build_prompt(const char *input_template, char *output) {
   }
 }
 
-/* Replace literal backslash-n sequences ("\\n") with actual newline characters.
-   Works in-place; 'str' buffer must be at most size bytes long. */
-void replace_escaped_newlines(char *str, size_t size) {
-  char buffer[MAX_PROMPT];
-  size_t i = 0, j = 0;
-  (void)size; // size not used now; we limit by MAX_PROMPT
-  while (str[i] != '\0' && j < MAX_PROMPT - 1) {
-    if (str[i] == '\\' && str[i + 1] == 'n') {
-      buffer[j++] = '\n';
-      i += 2;
-    } else {
-      buffer[j++] = str[i++];
-    }
-  }
-  buffer[j] = '\0';
-  /* Copy back safely */
-  strncpy(str, buffer, MAX_PROMPT - 1);
-  str[MAX_PROMPT - 1] = '\0';
-}
-
 int handle_builtin(char **args) {
   if (args[0] == NULL)
     return 0;
@@ -486,57 +504,83 @@ int handle_builtin(char **args) {
   return 0;
 }
 
+char *trim_whitespace(char *str) {
+  char *end;
+
+  while (isspace((unsigned char)*str))
+    str++;
+
+  if (*str == 0)
+    return str;
+
+  end = str + strlen(str) - 1;
+  while (end > str && isspace((unsigned char)*end))
+    end--;
+
+  end[1] = '\0';
+
+  return str;
+}
+
 void load_myshrc() {
+  char path[PATH_MAX];
+  FILE *file = NULL;
+
   const char *home = getenv("HOME");
   if (!home)
     return;
 
-  char path[1024];
-  snprintf(path, sizeof(path), "%s/.mythrc", home);
+  // 1. Try ~/.config/.mythsh
+  snprintf(path, sizeof(path), "%s/.config/.mythsh", home);
+  file = fopen(path, "r");
 
-  FILE *file = fopen(path, "r");
+  // 2. Fallback to ~/.mythrc
+  if (!file) {
+    snprintf(path, sizeof(path), "%s/.mythrc", home);
+    file = fopen(path, "r");
+  }
+
   if (!file)
     return; // no rc file, skip
 
   char line[MAX_INPUTS];
-  char *args[MAX_ARGS];
 
   while (fgets(line, sizeof(line), file)) {
-    /* remove trailing newline */
-    line[strcspn(line, "\n")] = 0;
-    /* skip comments and empty lines */
-    size_t len = strlen(line);
-    if (len == 0)
-      continue;
-    /* trim leading whitespace */
     char *p = line;
-    while (*p && (*p == ' ' || *p == '\t' || *p == '\r'))
+    // Skip leading whitespace
+    while (isspace((unsigned char)*p))
       p++;
-    if (*p == '#' || *p == '\0')
-      continue;
-    /* parse */
-    parse_input(p, args);
-    if (args[0] != NULL) {
-      /* treat rc commands as builtins where appropriate */
-      if (!handle_builtin(args)) {
-        /* if not builtin, you might want to exec them or ignore; here we ignore
-         */
-        // nah we aint gonna ignore them ... we gonna execute those commands
-        pid_t pid;
-        pid = fork();
 
-        if (pid == 0) {
-          // child process
-          execvp(args[0], args);
-          fprintf(stderr, "mythsh: %s: %s\n", args[0], strerror(errno));
-        } else if (pid > 0) {
-          wait(NULL);
-        } else {
-          perror("mythsh: fork error");
-        }
+    // Skip comments and empty lines
+    if (*p == '#' || *p == '\0' || *p == '\n')
+      continue;
+
+    // Look for '='
+    char *delim = strchr(p, '=');
+    if (delim) {
+      *delim = '\0';
+      char *key = trim_whitespace(p);
+      char *val = trim_whitespace(delim + 1);
+
+      if (strcmp(key, "theme") == 0) {
+        strncpy(theme, val, sizeof(theme) - 1);
+        theme[sizeof(theme) - 1] = '\0';
+      } else if (strcmp(key, "style") == 0) {
+        set_prompt_by_preset(val);
+      } else if (strcmp(key, "prompt") == 0) {
+        strncpy(current_prompt_template, val, MAX_PROMPT - 1);
+        current_prompt_template[MAX_PROMPT - 1] = '\0';
+        replace_escaped_newlines(current_prompt_template, MAX_PROMPT);
+        has_prompt_template = true;
       }
     }
   }
+  
+  // Refresh prompt after loading config
+  if (has_prompt_template) {
+    build_prompt(current_prompt_template, current_prompt);
+  }
+
   fclose(file);
 }
 
@@ -550,6 +594,78 @@ void enable_raw_mode() {
 }
 
 void disable_raw_mode(void) { tcsetattr(STDIN_FILENO, TCSANOW, &orig_term); }
+void execute_pipeline(char *input) {
+  char *commands[MAX_ARGS];
+  int num_cmds = 0;
+
+  // Split by |
+  char *cmd = strtok(input, "|");
+  while (cmd != NULL && num_cmds < MAX_ARGS) {
+    commands[num_cmds++] = cmd;
+    cmd = strtok(NULL, "|");
+  }
+
+  int i;
+  int pipefd[2];
+  int prev_fd = -1;
+
+  for (i = 0; i < num_cmds; i++) {
+    if (i < num_cmds - 1) {
+      if (pipe(pipefd) < 0) {
+        perror("pipe");
+        return;
+      }
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+      // Child
+      if (prev_fd != -1) {
+        dup2(prev_fd, STDIN_FILENO);
+        close(prev_fd);
+      }
+      if (i < num_cmds - 1) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        close(pipefd[0]); // Close read end
+      }
+
+      char *args[MAX_ARGS];
+      parse_input(commands[i], args);
+
+      if (args[0] == NULL)
+        exit(0);
+
+      // Handle builtins in pipeline
+      if (handle_builtin(args)) {
+        exit(0);
+      }
+
+      execvp(args[0], args);
+      fprintf(stderr, "mythsh: %s: %s\n", args[0], strerror(errno));
+      exit(127);
+
+    } else if (pid < 0) {
+      perror("fork");
+      return;
+    }
+
+    // Parent
+    if (prev_fd != -1) {
+      close(prev_fd);
+    }
+    if (i < num_cmds - 1) {
+      close(pipefd[1]);
+      prev_fd = pipefd[0];
+    }
+  }
+
+  // Wait for all children
+  for (i = 0; i < num_cmds; i++) {
+    wait(NULL);
+  }
+}
+
 int main(void) {
   load_myshrc();
   enable_raw_mode();
@@ -689,6 +805,11 @@ int main(void) {
 
     if (strcmp(input, "exit") == 0)
       break;
+
+    if (strchr(input, '|')) {
+      execute_pipeline(input);
+      continue;
+    }
 
     parse_input(input, args);
 
