@@ -10,6 +10,9 @@
 char *get_todo_path() {
   static char path[1024];
   char *home = getenv("HOME");
+  if (!home || home[0] == '\0') {
+    home = ".";
+  }
   snprintf(path, sizeof(path), "%s/%s", home, TODO_FILE);
   return path;
 }
@@ -91,10 +94,17 @@ void todo_done(int index) {
   }
 
   f = fopen(get_todo_path(), "w");
+  if (!f) {
+    perror("mythsh: could not open todo file");
+  }
   for (size_t i = 0; i < count; i++) {
-    fprintf(f, "%s\n", tasks[i]);
+    if (f) {
+      fprintf(f, "%s\n", tasks[i]);
+    }
     free(tasks[i]);
   }
-  fclose(f);
+  if (f) {
+    fclose(f);
+  }
   free(tasks);
 }

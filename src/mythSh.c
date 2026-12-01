@@ -35,6 +35,11 @@
 char theme[16] = "mini";
 
 struct termios orig_term;
+bool raw_mode_enabled = false;
+
+void load_myshrc(void);
+void save_history(void);
+void disable_raw_mode(void);
 
 char *history[MAX_HISTORY];
 int history_count = 0;
@@ -220,7 +225,7 @@ void build_prompt(const char *input_template, char *output) {
             if (written > 0)
               j += (written < (MAX_PROMPT - j) ? written : (MAX_PROMPT - j - 1));
           } else {
-            int written = snprintf(&temp[j], MAX_PROMPT - j,
+            int written = snprintf(&temp[j], MAX_PROMPT - j, "%s",
                                    use_utf8 ? "\033[38;5;240m\ue0b0\033[0m"
                                             : "-");
             if (written > 0)
@@ -322,7 +327,7 @@ void build_prompt(const char *input_template, char *output) {
           } else {
             // Optional: visual separator if not in git repo
             int written =
-                snprintf(&temp[j], MAX_PROMPT - j,
+                snprintf(&temp[j], MAX_PROMPT - j, "%s",
                          use_utf8 ? "\033[38;5;240m\ue0b0\033[0m" : "-");
             if (written > 0)
               j +=
@@ -362,7 +367,30 @@ int handle_builtin(char **args) {
   // exit
   if (strcmp(args[0], "exit") == 0) {
     printf("Goodbye!\n");
+    disable_raw_mode();
+    save_history();
     exit(0);
+  }
+
+  // help
+  if (strcmp(args[0], "help") == 0) {
+    printf("MythSh built-in commands:\n"
+           "  cd [dir]             Change working directory\n"
+           "  config               Reload configuration from ~/.config/.mythsh or ~/.mythrc\n"
+           "  theme <graphic|mini> Switch prompt theme\n"
+           "  setprompt <template> Set custom prompt template (%%u, %%h, %%d, %%g, \\n)\n"
+           "  mood <name>          Use preset mood (hacker, chill, gamer, lofi, ghoul)\n"
+           "  todo <add|list|done> Manage tasks in ~/.myth_todo\n"
+           "  help                 Show this help message\n"
+           "  exit                 Exit MythSh\n");
+    return 1;
+  }
+
+  // config
+  if (strcmp(args[0], "config") == 0) {
+    load_myshrc();
+    printf("Configuration reloaded.\n");
+    return 1;
   }
 
   // cd
@@ -584,16 +612,25 @@ void load_myshrc() {
   fclose(file);
 }
 
-void enable_raw_mode() {
-  tcgetattr(STDIN_FILENO, &orig_term); // save original terminal state
+void enable_raw_mode(void) {
+  if (!isatty(STDIN_FILENO) || raw_mode_enabled)
+    return;
+  if (tcgetattr(STDIN_FILENO, &orig_term) == -1) // save original terminal state
+    return;
   struct termios term = orig_term;
   term.c_lflag &= ~(ICANON | ECHO); // disable canonical mode and echo
   term.c_cc[VMIN] = 1;              // minimum number of characters for read
   term.c_cc[VTIME] = 0;             // timeout in deciseconds
-  tcsetattr(STDIN_FILENO, TCSANOW, &term);
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &term) == 0)
+    raw_mode_enabled = true;
 }
 
-void disable_raw_mode(void) { tcsetattr(STDIN_FILENO, TCSANOW, &orig_term); }
+void disable_raw_mode(void) {
+  if (!raw_mode_enabled)
+    return;
+  tcsetattr(STDIN_FILENO, TCSANOW, &orig_term);
+  raw_mode_enabled = false;
+}
 void execute_pipeline(char *input) {
   char *commands[MAX_ARGS];
   int num_cmds = 0;
@@ -666,6 +703,18 @@ void execute_pipeline(char *input) {
   }
 }
 
+static void clear_prompt_lines(void) {
+  printf("\r\033[K");
+  int lines = 0;
+  for (int i = 0; current_prompt[i]; i++) {
+    if (current_prompt[i] == '\n')
+      lines++;
+  }
+  for (int i = 0; i < lines; i++) {
+    printf("\033[A\033[K");
+  }
+}
+
 int main(void) {
   load_myshrc();
   enable_raw_mode();
@@ -674,6 +723,7 @@ int main(void) {
   char input[MAX_INPUTS];
   char *args[MAX_ARGS];
   int pos = 0;
+  bool interactive = isatty(STDIN_FILENO);
 
   pid_t pid;
   int status;
@@ -684,16 +734,30 @@ int main(void) {
       build_prompt(current_prompt_template, current_prompt);
     }
     memset(input, 0, sizeof(input));
-    printf("%s", current_prompt);
-    fflush(stdout);
+    if (interactive) {
+      printf("%s", current_prompt);
+      fflush(stdout);
+    }
 
+    bool got_eof = false;
     while (1) {
-      char c = getchar();
+      int c = getchar();
 
-      if (c == '\n') { // Enter
-        putchar('\n');
+      if (c == EOF) {
+        got_eof = true;
         break;
-      } else if (c == 127) { // Backspace
+      } else if (c == 4 && pos == 0) { // Ctrl+D on empty line
+        putchar('\n');
+        got_eof = true;
+        break;
+      } else if (c == 12) { // Ctrl+L
+        printf("\033[2J\033[H%s%s", current_prompt, input);
+        fflush(stdout);
+      } else if (c == '\n' || c == '\r') { // Enter
+        if (interactive)
+          putchar('\n');
+        break;
+      } else if (c == 127 || c == '\b') { // Backspace
         if (pos > 0) {
           pos--;
           input[pos] = '\0';
@@ -701,29 +765,14 @@ int main(void) {
           fflush(stdout);
         }
       } else if (c == '\033') { // Arrow keys
-        char c2 = getchar();
+        int c2 = getchar();
         if (c2 == '[') {
-          char dir = getchar();
+          int dir = getchar();
 
           if (dir == 'A') { // UP
             if (history_index > 0) {
               history_index--;
-              // Clear current line first
-              printf("\r\033[K");
-
-              // Count newlines in prompt
-              int lines = 0;
-              for (int i = 0; current_prompt[i]; i++) {
-                if (current_prompt[i] == '\n')
-                  lines++;
-              }
-
-              // Move up and clear each prompt line
-              for (int i = 0; i < lines; i++) {
-                printf("\033[A\033[K");
-              }
-
-              // Reprint prompt and history
+              clear_prompt_lines();
               printf("\r%s%s", current_prompt, history[history_index]);
               fflush(stdout);
               strncpy(input, history[history_index], sizeof(input) - 1);
@@ -733,44 +782,14 @@ int main(void) {
           } else if (dir == 'B') { // DOWN
             if (history_index < history_count - 1) {
               history_index++;
-              // Clear current line first
-              printf("\r\033[K");
-
-              // Count newlines in prompt
-              int lines = 0;
-              for (int i = 0; current_prompt[i]; i++) {
-                if (current_prompt[i] == '\n')
-                  lines++;
-              }
-
-              // Move up and clear each prompt line
-              for (int i = 0; i < lines; i++) {
-                printf("\033[A\033[K");
-              }
-
-              // Reprint prompt and history
+              clear_prompt_lines();
               printf("\r%s%s", current_prompt, history[history_index]);
               fflush(stdout);
               strncpy(input, history[history_index], sizeof(input) - 1);
               input[sizeof(input) - 1] = '\0';
               pos = (int)strnlen(input, sizeof(input));
             } else {
-              // Clear current line first
-              printf("\r\033[K");
-
-              // Count newlines in prompt
-              int lines = 0;
-              for (int i = 0; current_prompt[i]; i++) {
-                if (current_prompt[i] == '\n')
-                  lines++;
-              }
-
-              // Move up and clear each prompt line
-              for (int i = 0; i < lines; i++) {
-                printf("\033[A\033[K");
-              }
-
-              // Reprint just the prompt
+              clear_prompt_lines();
               printf("\r%s", current_prompt);
               fflush(stdout);
               input[0] = '\0';
@@ -779,17 +798,24 @@ int main(void) {
             }
           }
         }
-      } else { // normal character
+      } else if (c >= 32 || (unsigned char)c >= 128) { // printable / UTF-8 byte
         if (pos < (int)sizeof(input) - 1) {
-          input[pos++] = c;
-          putchar(c);
-          fflush(stdout);
+          input[pos++] = (char)c;
+          if (interactive) {
+            putchar(c);
+            fflush(stdout);
+          }
         } else {
-          putchar('\a');
-          fflush(stdout);
+          if (interactive) {
+            putchar('\a');
+            fflush(stdout);
+          }
         }
       }
     }
+
+    if (got_eof && pos == 0)
+      break;
 
     if (pos > 0) {
       input[pos] = '\0';
@@ -807,18 +833,29 @@ int main(void) {
       break;
 
     if (strchr(input, '|')) {
+      disable_raw_mode();
       execute_pipeline(input);
+      enable_raw_mode();
+      if (got_eof)
+        break;
       continue;
     }
 
     parse_input(input, args);
 
-    if (args[0] == NULL)
+    if (args[0] == NULL) {
+      if (got_eof)
+        break;
       continue;
+    }
 
-    if (handle_builtin(args))
+    if (handle_builtin(args)) {
+      if (got_eof)
+        break;
       continue;
+    }
 
+    disable_raw_mode();
     pid = fork();
 
     if (pid == 0) { // child
@@ -830,6 +867,10 @@ int main(void) {
     } else {
       perror("mythsh: fork error");
     }
+    enable_raw_mode();
+
+    if (got_eof)
+      break;
   }
 
   disable_raw_mode();

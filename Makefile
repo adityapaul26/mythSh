@@ -1,4 +1,4 @@
-CC = gcc
+CC = cc
 CFLAGS = -Wall -Wextra -Isrc
 
 SRC = src/mythSh.c src/todo.c
